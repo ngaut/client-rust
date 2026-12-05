@@ -1053,7 +1053,7 @@ use crate::Priority;
 use crate::Result;
 use crate::Value;
 
-const SNAPSHOT_READ_TIMEOUT_SHORT: Duration = Duration::from_secs(30);
+pub(crate) const SNAPSHOT_READ_TIMEOUT_SHORT: Duration = Duration::from_secs(30);
 const SNAPSHOT_READ_TIMEOUT_MEDIUM: Duration = Duration::from_secs(60);
 /// client-go's `txnkv/txnsnapshot.DefaultScanBatchSize`.
 pub(crate) const DEFAULT_SNAPSHOT_SCAN_BATCH_SIZE: u32 = super::snapshot::DEFAULT_SCAN_BATCH_SIZE;
@@ -1738,7 +1738,7 @@ impl<PdC: PdClient> BatchGet<PdC> {
     }
 }
 
-fn apply_snapshot_resource_group_tag<R: StoreRequest>(
+pub(crate) fn apply_snapshot_resource_group_tag<R: StoreRequest>(
     request: &mut R,
     static_tag: Option<&Vec<u8>>,
     transaction_tagger: Option<&TransactionResourceGroupTagger>,

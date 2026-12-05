@@ -1952,6 +1952,11 @@ struct ReadLockState {
 }
 
 impl ReadLockContext {
+    pub(crate) fn is_empty(&self) -> bool {
+        let state = self.state.read().unwrap();
+        state.resolved.is_empty() && state.committed.is_empty()
+    }
+
     pub(crate) fn add_resolved(&self, txn_id: u64) {
         self.state.write().unwrap().resolved.insert(txn_id);
     }
