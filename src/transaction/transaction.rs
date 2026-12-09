@@ -681,6 +681,75 @@ impl TxnInfo {
     }
 }
 type AutoHeartbeatStarter = Arc<dyn Fn(MinCommitTsManager, bool) + Send + Sync>;
+
+#[derive(Default)]
+struct HeartbeatControl {
+    generation: atomic::AtomicU64,
+    registered: atomic::AtomicBool,
+    abort_handle: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl HeartbeatControl {
+    fn next_generation(&self) -> u64 {
+        self.generation
+            .fetch_add(1, atomic::Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.generation.load(atomic::Ordering::Acquire)
+    }
+
+    fn register(&self, generation: u64, handle: tokio::task::AbortHandle) {
+        self.registered.store(true, atomic::Ordering::SeqCst);
+        let mut slot = self
+            .abort_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.generation.load(atomic::Ordering::SeqCst) != generation {
+            handle.abort();
+            return;
+        }
+        if let Some(previous) = slot.replace(handle) {
+            previous.abort();
+        }
+    }
+
+    fn clear_if_generation(&self, generation: u64) {
+        let mut slot = self
+            .abort_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.generation.load(atomic::Ordering::SeqCst) == generation {
+            let _ = slot.take();
+        }
+    }
+
+    fn cancel(&self) {
+        self.generation.fetch_add(1, atomic::Ordering::SeqCst);
+        if !self.registered.load(atomic::Ordering::SeqCst) {
+            return;
+        }
+        let handle = self
+            .abort_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            handle.abort();
+        }
+    }
+}
+
+struct LifecyclePostGuard(Option<Arc<dyn Fn() + Send + Sync>>);
+
+impl Drop for LifecyclePostGuard {
+    fn drop(&mut self) {
+        if let Some(post) = self.0.take() {
+            post();
+        }
+    }
+}
 type TxnFileResourceAccounting = (
     ResourceGroupControllerHandle,
     String,
@@ -1931,7 +2000,7 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     /// Shared client-side final-status and resolving-lock observer state.
     lock_resolver_context: ResolveLocksContext,
     is_heartbeat_started: Arc<atomic::AtomicBool>,
-    heartbeat_generation: Arc<atomic::AtomicU64>,
+    heartbeat_control: Arc<HeartbeatControl>,
     committer_initialized: bool,
     /// client-go `ctx.Value(util.SessionID)` of the current call.
     context_session_id: u64,
@@ -2064,7 +2133,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             read_lock_context,
             lock_resolver_context: ResolveLocksContext::default(),
             is_heartbeat_started: Arc::new(atomic::AtomicBool::new(false)),
-            heartbeat_generation: Arc::new(atomic::AtomicU64::new(0)),
+            heartbeat_control: Arc::new(HeartbeatControl::default()),
             committer_initialized: pipelined,
             context_session_id: 0,
             pessimistic_lock_count: 0,
@@ -4368,8 +4437,11 @@ impl<PdC: PdClient> Transaction<PdC> {
         ) {
             return Err(crate::error::StaticError::InvalidTransaction.into());
         }
-        let _close_on_error =
-            TransactionAttemptGuard::new(self.status.clone(), TransactionStatus::StartedCommit);
+        let _close_on_error = TransactionAttemptGuard::new(
+            self.status.clone(),
+            self.heartbeat_control.clone(),
+            TransactionStatus::StartedCommit,
+        );
         // Record that the commit path has been entered; prewrite may place 2PC
         // locks. A later rollback needs this even after the status has moved on
         // to `StartedRollback` (see `rollback`).
@@ -4623,7 +4695,17 @@ impl<PdC: PdClient> Transaction<PdC> {
         let trace_context = crate::trace::current_trace_context();
         let commit_details = crate::util::commit_details_from_context(&trace_context).cloned();
         let write_keys = mutations.len();
-        let auto_heartbeat_starter = self.auto_heartbeat_starter(None);
+        let auto_heartbeat_starter = if self.is_heartbeat_started.load(atomic::Ordering::Acquire) {
+            None
+        } else {
+            let config = crate::config::get_global_config();
+            let may_need_heartbeat = may_need_auto_heartbeat(write_size, &config);
+            if may_need_heartbeat {
+                self.auto_heartbeat_starter(None)
+            } else {
+                None
+            }
+        };
         let committer = Committer::new(
             primary_key,
             mutations,
@@ -4768,8 +4850,11 @@ impl<PdC: PdClient> Transaction<PdC> {
         ) {
             return Err(crate::error::StaticError::InvalidTransaction.into());
         }
-        let _close_on_error =
-            TransactionAttemptGuard::new(self.status.clone(), TransactionStatus::StartedRollback);
+        let _close_on_error = TransactionAttemptGuard::new(
+            self.status.clone(),
+            self.heartbeat_control.clone(),
+            TransactionStatus::StartedRollback,
+        );
         if self
             .aggressive_locking
             .as_ref()
@@ -6320,12 +6405,185 @@ impl<PdC: PdClient> Transaction<PdC> {
         matches!(self.options.kind, TransactionKind::Pessimistic(_))
     }
 
-    fn auto_heartbeat_starter(
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_auto_heartbeat_task(
+        started: Arc<atomic::AtomicBool>,
+        heartbeat_control: Arc<HeartbeatControl>,
+        status: Arc<atomic::AtomicU8>,
+        start_ts: Timestamp,
+        primary_key: Key,
+        region_backoff: Backoff,
+        rpc: Arc<PdC>,
+        store_oracle: crate::oracle::StoreOracle,
+        heartbeat_interval: Duration,
+        keyspace: Keyspace,
+        keyspace_name: Option<String>,
+        rpc_interceptor: Option<RpcInterceptorChain>,
+        ru_details: Option<Arc<crate::RuDetails>>,
+        commit_settings: CommitSettings,
+        lifecycle_hooks: LifecycleHooks,
+        killed: Option<Arc<atomic::AtomicU32>>,
+        lock_expired: Option<Arc<atomic::AtomicU32>>,
+        min_commit_ts: MinCommitTsManager,
+        is_txn_file: bool,
+    ) {
+        if started
+            .compare_exchange(
+                false,
+                true,
+                atomic::Ordering::AcqRel,
+                atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        if Self::is_terminal_status(status.load(atomic::Ordering::Acquire).into()) {
+            return;
+        }
+        let generation = heartbeat_control.next_generation();
+        let control_for_task = Arc::clone(&heartbeat_control);
+        let status_for_task = Arc::clone(&status);
+        let start_ts_for_log = start_ts.version();
+        let join_handle = tokio::spawn(crate::async_util::with_background_rpc_context(
+            crate::async_util::Cancellation::default(),
+            async move {
+                if let Some(pre) = lifecycle_hooks.pre {
+                    pre();
+                }
+                let _post_guard = LifecyclePostGuard(lifecycle_hooks.post);
+                let mut consecutive_failures = 0_u32;
+                loop {
+                    tokio::time::sleep(heartbeat_interval).await;
+                    if control_for_task.current_generation() != generation {
+                        break;
+                    }
+                    let transaction_status: TransactionStatus =
+                        status_for_task.load(atomic::Ordering::Acquire).into();
+                    if matches!(
+                        transaction_status,
+                        TransactionStatus::Rolledback
+                            | TransactionStatus::Committed
+                            | TransactionStatus::Dropped
+                    ) {
+                        break;
+                    }
+                    if killed
+                        .as_ref()
+                        .is_some_and(|killed| killed.load(atomic::Ordering::Acquire) != 0)
+                    {
+                        break;
+                    }
+                    // client-go `keepAlive`: `GetTimestampWithRetry` on
+                    // `NewBackofferWithVars(context.Background(),
+                    // keepAliveMaxBackoff, c.txn.vars)`.
+                    let mut bo = RetryBackoffer::with_variables(
+                        crate::async_util::Cancellation::default(),
+                        KEEP_ALIVE_MAX_BACKOFF,
+                        commit_settings.variables.clone(),
+                    );
+                    let now = match store_oracle.get_timestamp_with_retry(&rpc, &mut bo).await {
+                        Ok(now) => now,
+                        Err(error) => {
+                            log::warn!(error:% = error; "keepAlive get tso fail");
+                            break;
+                        }
+                    };
+                    let uptime = crate::oracle::extract_physical(now.version())
+                        .saturating_sub(crate::oracle::extract_physical(start_ts.version()))
+                        .max(0) as u64;
+                    let max_txn_ttl = crate::config::get_global_config().max_txn_ttl;
+                    if uptime > max_txn_ttl {
+                        log::info!(
+                            txnStartTS = start_ts_for_log,
+                            uptime = uptime,
+                            maxTxnTTL = max_txn_ttl,
+                            isPipelinedTxn = false;
+                            "ttlManager live up to its lifetime"
+                        );
+                        if let Some(lock_expired) = &lock_expired {
+                            lock_expired.store(1, atomic::Ordering::Release);
+                        }
+                        break;
+                    }
+                    let new_ttl = uptime.saturating_add(managed_lock_ttl());
+                    log::info!(
+                        startTS = start_ts_for_log,
+                        newTTL = new_ttl,
+                        isPipelinedTxn = false;
+                        "send TxnHeartBeat"
+                    );
+                    let mut request =
+                        new_heart_beat_request(start_ts.clone(), primary_key.clone(), new_ttl);
+                    request.min_commit_ts = min_commit_ts.get();
+                    request.is_txn_file = is_txn_file;
+                    commit_settings
+                        .apply_heartbeat_request(&mut request, MAX_WRITE_EXECUTION_TIME);
+                    let result = plan_with_keyspace_name(
+                        rpc.clone(),
+                        keyspace,
+                        keyspace_name.as_deref(),
+                        rpc_interceptor.clone(),
+                        None,
+                        None,
+                        ru_details.clone(),
+                        ReplicaReadConfig::default(),
+                        request,
+                    )
+                    .retry_multi_region(region_backoff.clone())
+                    .extract_error()
+                    .merge(CollectSingle)
+                    .post_process_default()
+                    .plan()
+                    .execute()
+                    .await;
+                    match result {
+                        Ok(_) => consecutive_failures = 0,
+                        Err(error) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            log::debug!(
+                                error:% = error,
+                                txnStartTS = start_ts_for_log,
+                                isPipelinedTxn = false;
+                                "send TxnHeartBeat failed"
+                            );
+                            if heartbeat_error_stops_immediately(&error)
+                                || consecutive_failures > 10
+                            {
+                                log::warn!(
+                                    error:% = error,
+                                    consecutiveFailure = consecutive_failures,
+                                    txnStartTS = start_ts_for_log,
+                                    isPipelinedTxn = false;
+                                    "stop TxnHeartBeat"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                control_for_task.clear_if_generation(generation);
+            },
+        ));
+        heartbeat_control.register(generation, join_handle.abort_handle());
+        if Self::is_terminal_status(status.load(atomic::Ordering::Acquire).into()) {
+            heartbeat_control.cancel();
+        }
+    }
+
+    fn prepare_auto_heartbeat(
         &self,
         lock_context: Option<&LockContext>,
-    ) -> Option<AutoHeartbeatStarter> {
+    ) -> Option<PreparedAutoHeartbeat<PdC>> {
         // Go `ttlManager.run`.
-        if crate::util::eval_failpoint("doNotKeepAlive", crate::util::FailpointValue).ok().flatten().is_some() {
+        if self.is_heartbeat_started.load(atomic::Ordering::Acquire) {
+            return None;
+        }
+        if crate::util::eval_failpoint("doNotKeepAlive", crate::util::FailpointValue)
+            .ok()
+            .flatten()
+            .is_some()
+        {
             return None;
         }
         if self.is_pipelined() || !self.options.heartbeat_option.is_auto_heartbeat() {
@@ -6333,7 +6591,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
         let primary_key = self.buffer.get_primary_key()?;
         let started = self.is_heartbeat_started.clone();
-        let heartbeat_generation = self.heartbeat_generation.clone();
+        let heartbeat_control = self.heartbeat_control.clone();
         let status = self.status.clone();
         let start_ts = self.timestamp.clone();
         let region_backoff = self.options.retry_options.region_backoff.clone();
@@ -6355,164 +6613,40 @@ impl<PdC: PdClient> Transaction<PdC> {
         let killed = lock_context.and_then(|context| context.killed.clone());
         let lock_expired = lock_context.and_then(|context| context.lock_expired.clone());
 
+        Some(PreparedAutoHeartbeat {
+            started,
+            heartbeat_control,
+            status,
+            start_ts,
+            primary_key,
+            region_backoff,
+            rpc,
+            store_oracle,
+            heartbeat_interval,
+            keyspace,
+            keyspace_name,
+            rpc_interceptor,
+            ru_details,
+            commit_settings,
+            lifecycle_hooks,
+            killed,
+            lock_expired,
+        })
+    }
+
+    fn auto_heartbeat_starter(
+        &self,
+        lock_context: Option<&LockContext>,
+    ) -> Option<AutoHeartbeatStarter> {
+        let prepared = self.prepare_auto_heartbeat(lock_context)?;
         Some(Arc::new(move |min_commit_ts, is_txn_file| {
-            if started
-                .compare_exchange(
-                    false,
-                    true,
-                    atomic::Ordering::AcqRel,
-                    atomic::Ordering::Acquire,
-                )
-                .is_err()
-            {
-                return;
-            }
-            let generation = heartbeat_generation
-                .fetch_add(1, atomic::Ordering::AcqRel)
-                .wrapping_add(1);
-            let current_generation = heartbeat_generation.clone();
-            let status = status.clone();
-            let start_ts = start_ts.clone();
-            let primary_key = primary_key.clone();
-            let region_backoff = region_backoff.clone();
-            let rpc = rpc.clone();
-            let store_oracle = store_oracle.clone();
-            let keyspace_name = keyspace_name.clone();
-            let rpc_interceptor = rpc_interceptor.clone();
-            let ru_details = ru_details.clone();
-            let commit_settings = commit_settings.clone();
-            let lifecycle_hooks = lifecycle_hooks.clone();
-            let killed = killed.clone();
-            let lock_expired = lock_expired.clone();
-            let min_commit_ts = min_commit_ts.clone();
-            let start_ts_for_log = start_ts.version();
-            tokio::spawn(crate::async_util::with_background_rpc_context(
-                crate::async_util::Cancellation::default(),
-                async move {
-                    if let Some(pre) = lifecycle_hooks.pre {
-                        pre();
-                    }
-                    let mut consecutive_failures = 0_u32;
-                    loop {
-                        tokio::time::sleep(heartbeat_interval).await;
-                        if current_generation.load(atomic::Ordering::Acquire) != generation {
-                            break;
-                        }
-                        let transaction_status: TransactionStatus =
-                            status.load(atomic::Ordering::Acquire).into();
-                        if matches!(
-                            transaction_status,
-                            TransactionStatus::Rolledback
-                                | TransactionStatus::Committed
-                                | TransactionStatus::Dropped
-                        ) {
-                            break;
-                        }
-                        if killed
-                            .as_ref()
-                            .is_some_and(|killed| killed.load(atomic::Ordering::Acquire) != 0)
-                        {
-                            break;
-                        }
-                        // client-go `keepAlive`: `GetTimestampWithRetry` on
-                        // `NewBackofferWithVars(context.Background(),
-                        // keepAliveMaxBackoff, c.txn.vars)`.
-                        let mut bo = RetryBackoffer::with_variables(
-                            crate::async_util::Cancellation::default(),
-                            KEEP_ALIVE_MAX_BACKOFF,
-                            commit_settings.variables.clone(),
-                        );
-                        let now = match store_oracle.get_timestamp_with_retry(&rpc, &mut bo).await {
-                            Ok(now) => now,
-                            Err(error) => {
-                                log::warn!(error:% = error; "keepAlive get tso fail");
-                                break;
-                            }
-                        };
-                        let uptime = crate::oracle::extract_physical(now.version())
-                            .saturating_sub(crate::oracle::extract_physical(start_ts.version()))
-                            .max(0) as u64;
-                        let max_txn_ttl = crate::config::get_global_config().max_txn_ttl;
-                        if uptime > max_txn_ttl {
-                            log::info!(
-                                txnStartTS = start_ts_for_log,
-                                uptime = uptime,
-                                maxTxnTTL = max_txn_ttl,
-                                isPipelinedTxn = false;
-                                "ttlManager live up to its lifetime"
-                            );
-                            if let Some(lock_expired) = &lock_expired {
-                                lock_expired.store(1, atomic::Ordering::Release);
-                            }
-                            break;
-                        }
-                        let new_ttl = uptime.saturating_add(managed_lock_ttl());
-                        log::info!(
-                            startTS = start_ts_for_log,
-                            newTTL = new_ttl,
-                            isPipelinedTxn = false;
-                            "send TxnHeartBeat"
-                        );
-                        let mut request =
-                            new_heart_beat_request(start_ts.clone(), primary_key.clone(), new_ttl);
-                        request.min_commit_ts = min_commit_ts.get();
-                        request.is_txn_file = is_txn_file;
-                        commit_settings
-                            .apply_heartbeat_request(&mut request, MAX_WRITE_EXECUTION_TIME);
-                        let result = plan_with_keyspace_name(
-                            rpc.clone(),
-                            keyspace,
-                            keyspace_name.as_deref(),
-                            rpc_interceptor.clone(),
-                            None,
-                            None,
-                            ru_details.clone(),
-                            ReplicaReadConfig::default(),
-                            request,
-                        )
-                        .retry_multi_region(region_backoff.clone())
-                        .extract_error()
-                        .merge(CollectSingle)
-                        .post_process_default()
-                        .plan()
-                        .execute()
-                        .await;
-                        match result {
-                            Ok(_) => consecutive_failures = 0,
-                            Err(error) => {
-                                consecutive_failures = consecutive_failures.saturating_add(1);
-                                log::debug!(
-                                    error:% = error,
-                                    txnStartTS = start_ts_for_log,
-                                    isPipelinedTxn = false;
-                                    "send TxnHeartBeat failed"
-                                );
-                                if heartbeat_error_stops_immediately(&error)
-                                    || consecutive_failures > 10
-                                {
-                                    log::warn!(
-                                        error:% = error,
-                                        consecutiveFailure = consecutive_failures,
-                                        txnStartTS = start_ts_for_log,
-                                        isPipelinedTxn = false;
-                                        "stop TxnHeartBeat"
-                                    );
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(post) = lifecycle_hooks.post {
-                        post();
-                    }
-                },
-            ));
+            prepared.spawn(min_commit_ts, is_txn_file);
         }))
     }
 
     async fn start_auto_heartbeat(&mut self, lock_context: Option<&LockContext>) {
-        if let Some(start) = self.auto_heartbeat_starter(lock_context) {
-            start(MinCommitTsManager::default(), false);
+        if let Some(prepared) = self.prepare_auto_heartbeat(lock_context) {
+            prepared.spawn_owned(MinCommitTsManager::default(), false);
         }
     }
 
@@ -6521,8 +6655,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             .is_heartbeat_started
             .swap(false, atomic::Ordering::AcqRel)
         {
-            self.heartbeat_generation
-                .fetch_add(1, atomic::Ordering::AcqRel);
+            self.heartbeat_control.cancel();
         }
     }
 
@@ -6530,8 +6663,20 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.status.load(atomic::Ordering::Acquire).into()
     }
 
+    fn is_terminal_status(status: TransactionStatus) -> bool {
+        matches!(
+            status,
+            TransactionStatus::Committed
+                | TransactionStatus::Rolledback
+                | TransactionStatus::Dropped
+        )
+    }
+
     fn set_status(&self, status: TransactionStatus) {
-        self.status.store(status as u8, atomic::Ordering::Release);
+        self.status.store(status as u8, atomic::Ordering::SeqCst);
+        if Self::is_terminal_status(status) {
+            self.heartbeat_control.cancel();
+        }
     }
 
     fn transit_status<F>(&self, check_status: F, next: TransactionStatus) -> bool
@@ -6546,10 +6691,15 @@ impl<PdC: PdClient> Transaction<PdC> {
             match self.status.compare_exchange_weak(
                 current as u8,
                 next as u8,
-                atomic::Ordering::AcqRel,
-                atomic::Ordering::Acquire,
+                atomic::Ordering::SeqCst,
+                atomic::Ordering::SeqCst,
             ) {
-                Ok(_) => return true,
+                Ok(_) => {
+                    if Self::is_terminal_status(next) {
+                        self.heartbeat_control.cancel();
+                    }
+                    return true;
+                }
                 Err(x) => current = x.into(),
             }
         }
@@ -6596,9 +6746,12 @@ impl<PdC: PdClient> Drop for Transaction<PdC> {
     fn drop(&mut self) {
         self.pipelined_cancellation.cancel();
         if std::thread::panicking() {
+            self.set_status(TransactionStatus::Dropped);
             return;
         }
-        if self.get_status() == TransactionStatus::Active {
+        let was_active = self.get_status() == TransactionStatus::Active;
+        self.set_status(TransactionStatus::Dropped);
+        if was_active {
             let start_ts = self.timestamp.version();
             match self.options.check_level {
                 CheckLevel::Panic => {
@@ -6608,7 +6761,6 @@ impl<PdC: PdClient> Drop for Transaction<PdC> {
                 CheckLevel::Warn | CheckLevel::None => {}
             }
         }
-        self.set_status(TransactionStatus::Dropped);
     }
 }
 
@@ -6698,6 +6850,82 @@ async fn wait_scatter_region_finish<PdC: PdClient>(rpc: Arc<PdC>, region_id: u64
 
 /// client-go `executeTxnFile`'s `steps`: each step's name and the time since
 /// the previous one, rendered as Go's `step.String()`.
+fn may_need_auto_heartbeat(write_size: u64, config: &crate::config::Config) -> bool {
+    config.tikv_client.ttl_refreshed_txn_size < 0
+        || write_size > config.tikv_client.ttl_refreshed_txn_size as u64
+        || !config.tikv_client.txn_chunk_writer_addr.is_empty()
+}
+
+struct PreparedAutoHeartbeat<PdC: PdClient> {
+    started: Arc<atomic::AtomicBool>,
+    heartbeat_control: Arc<HeartbeatControl>,
+    status: Arc<atomic::AtomicU8>,
+    start_ts: Timestamp,
+    primary_key: Key,
+    region_backoff: Backoff,
+    rpc: Arc<PdC>,
+    store_oracle: crate::oracle::StoreOracle,
+    heartbeat_interval: Duration,
+    keyspace: Keyspace,
+    keyspace_name: Option<String>,
+    rpc_interceptor: Option<RpcInterceptorChain>,
+    ru_details: Option<Arc<crate::RuDetails>>,
+    commit_settings: CommitSettings,
+    lifecycle_hooks: LifecycleHooks,
+    killed: Option<Arc<atomic::AtomicU32>>,
+    lock_expired: Option<Arc<atomic::AtomicU32>>,
+}
+
+impl<PdC: PdClient> PreparedAutoHeartbeat<PdC> {
+    fn spawn(&self, min_commit_ts: MinCommitTsManager, is_txn_file: bool) {
+        Transaction::spawn_auto_heartbeat_task(
+            self.started.clone(),
+            self.heartbeat_control.clone(),
+            self.status.clone(),
+            self.start_ts.clone(),
+            self.primary_key.clone(),
+            self.region_backoff.clone(),
+            self.rpc.clone(),
+            self.store_oracle.clone(),
+            self.heartbeat_interval,
+            self.keyspace,
+            self.keyspace_name.clone(),
+            self.rpc_interceptor.clone(),
+            self.ru_details.clone(),
+            self.commit_settings.clone(),
+            self.lifecycle_hooks.clone(),
+            self.killed.clone(),
+            self.lock_expired.clone(),
+            min_commit_ts,
+            is_txn_file,
+        );
+    }
+
+    fn spawn_owned(self, min_commit_ts: MinCommitTsManager, is_txn_file: bool) {
+        Transaction::spawn_auto_heartbeat_task(
+            self.started,
+            self.heartbeat_control,
+            self.status,
+            self.start_ts,
+            self.primary_key,
+            self.region_backoff,
+            self.rpc,
+            self.store_oracle,
+            self.heartbeat_interval,
+            self.keyspace,
+            self.keyspace_name,
+            self.rpc_interceptor,
+            self.ru_details,
+            self.commit_settings,
+            self.lifecycle_hooks,
+            self.killed,
+            self.lock_expired,
+            min_commit_ts,
+            is_txn_file,
+        );
+    }
+}
+
 struct TxnFileSteps {
     start: Instant,
     rendered: Vec<String>,
@@ -10824,13 +11052,19 @@ enum TransactionStatus {
 /// terminal state, mark it dropped and stop transaction-owned background work.
 struct TransactionAttemptGuard {
     status: Arc<AtomicU8>,
+    heartbeat_control: Arc<HeartbeatControl>,
     in_progress: TransactionStatus,
 }
 
 impl TransactionAttemptGuard {
-    fn new(status: Arc<AtomicU8>, in_progress: TransactionStatus) -> Self {
+    fn new(
+        status: Arc<AtomicU8>,
+        heartbeat_control: Arc<HeartbeatControl>,
+        in_progress: TransactionStatus,
+    ) -> Self {
         Self {
             status,
+            heartbeat_control,
             in_progress,
         }
     }
@@ -10838,12 +11072,18 @@ impl TransactionAttemptGuard {
 
 impl Drop for TransactionAttemptGuard {
     fn drop(&mut self) {
-        let _ = self.status.compare_exchange(
-            self.in_progress as u8,
-            TransactionStatus::Dropped as u8,
-            atomic::Ordering::AcqRel,
-            atomic::Ordering::Acquire,
-        );
+        if self
+            .status
+            .compare_exchange(
+                self.in_progress as u8,
+                TransactionStatus::Dropped as u8,
+                atomic::Ordering::SeqCst,
+                atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            self.heartbeat_control.cancel();
+        }
     }
 }
 
@@ -18896,6 +19136,117 @@ mod tests {
         assert_eq!(*observed.lock().unwrap(), Some((77, true)));
     }
 
+    #[tokio::test]
+    async fn auto_heartbeat_cancels_immediately_on_terminal_status_and_runs_post_hook() {
+        let pre_notify = Arc::new(tokio::sync::Notify::new());
+        let post_notify = Arc::new(tokio::sync::Notify::new());
+        let pre_count = Arc::new(AtomicUsize::new(0));
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let pre_notify_hook = Arc::clone(&pre_notify);
+        let post_notify_hook = Arc::clone(&post_notify);
+        let pre_count_hook = Arc::clone(&pre_count);
+        let post_count_hook = Arc::clone(&post_count);
+
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            |_: &dyn Any| panic!("heartbeat RPC must not fire before the long interval"),
+        )));
+        let mut transaction = Transaction::new(
+            Timestamp::from_version(1),
+            pd_client,
+            TransactionOptions::new_optimistic()
+                .heartbeat_option(HeartbeatOption::FixedTime(Duration::from_secs(60)))
+                .drop_check(CheckLevel::None),
+            Keyspace::Disable,
+        );
+        transaction.set_background_task_lifecycle_hooks(crate::LifecycleHooks {
+            pre: Some(Arc::new(move || {
+                pre_count_hook.fetch_add(1, Ordering::SeqCst);
+                pre_notify_hook.notify_one();
+            })),
+            post: Some(Arc::new(move || {
+                post_count_hook.fetch_add(1, Ordering::SeqCst);
+                post_notify_hook.notify_one();
+            })),
+        });
+        transaction
+            .buffer
+            .primary_key_or(&Key::from(b"primary".to_vec()));
+
+        transaction.start_auto_heartbeat(None).await;
+        tokio::time::timeout(Duration::from_secs(1), pre_notify.notified())
+            .await
+            .expect("heartbeat pre lifecycle hook ran");
+
+        // Committing cancels the 60s sleeping task immediately and runs `post`.
+        transaction.set_status(TransactionStatus::Committed);
+        tokio::time::timeout(Duration::from_secs(1), post_notify.notified())
+            .await
+            .expect("heartbeat post lifecycle hook ran immediately upon terminal status");
+        assert_eq!(pre_count.load(Ordering::SeqCst), 1);
+        assert_eq!(post_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_heartbeat_cancels_on_reset_and_allows_restart() {
+        let pre_notify = Arc::new(tokio::sync::Notify::new());
+        let post_notify = Arc::new(tokio::sync::Notify::new());
+        let pre_count = Arc::new(AtomicUsize::new(0));
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let pre_notify_hook = Arc::clone(&pre_notify);
+        let post_notify_hook = Arc::clone(&post_notify);
+        let pre_count_hook = Arc::clone(&pre_count);
+        let post_count_hook = Arc::clone(&post_count);
+
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            |_: &dyn Any| panic!("heartbeat RPC must not fire before the long interval"),
+        )));
+        let mut transaction = Transaction::new(
+            Timestamp::from_version(1),
+            pd_client,
+            TransactionOptions::new_optimistic()
+                .heartbeat_option(HeartbeatOption::FixedTime(Duration::from_secs(60)))
+                .drop_check(CheckLevel::None),
+            Keyspace::Disable,
+        );
+        transaction.set_background_task_lifecycle_hooks(crate::LifecycleHooks {
+            pre: Some(Arc::new(move || {
+                pre_count_hook.fetch_add(1, Ordering::SeqCst);
+                pre_notify_hook.notify_one();
+            })),
+            post: Some(Arc::new(move || {
+                post_count_hook.fetch_add(1, Ordering::SeqCst);
+                post_notify_hook.notify_one();
+            })),
+        });
+        transaction
+            .buffer
+            .primary_key_or(&Key::from(b"primary".to_vec()));
+
+        transaction.start_auto_heartbeat(None).await;
+        tokio::time::timeout(Duration::from_secs(1), pre_notify.notified())
+            .await
+            .expect("first heartbeat pre hook ran");
+
+        transaction.reset_auto_heartbeat();
+        tokio::time::timeout(Duration::from_secs(1), post_notify.notified())
+            .await
+            .expect("reset cancelled first heartbeat task immediately");
+        assert_eq!(pre_count.load(Ordering::SeqCst), 1);
+        assert_eq!(post_count.load(Ordering::SeqCst), 1);
+
+        // Restarting after reset spawns a fresh generation, cancelled on Drop.
+        transaction.start_auto_heartbeat(None).await;
+        tokio::time::timeout(Duration::from_secs(1), pre_notify.notified())
+            .await
+            .expect("second heartbeat pre hook ran");
+        drop(transaction);
+        tokio::time::timeout(Duration::from_secs(1), post_notify.notified())
+            .await
+            .expect("dropping transaction cancelled restarted heartbeat task immediately");
+        assert_eq!(pre_count.load(Ordering::SeqCst), 2);
+        assert_eq!(post_count.load(Ordering::SeqCst), 2);
+    }
+
     /// client-go's `broadcastToAllStores` logs each TiKV store's failure on
     /// its own line, with the store's id and address.
     #[tokio::test]
@@ -24723,5 +25074,99 @@ mod ownership_regressions {
                 }
             }
         }
+    }
+
+    #[test]
+    fn may_need_auto_heartbeat_matches_go_negative_threshold() {
+        let mut config = crate::config::Config::default();
+        config.tikv_client.txn_chunk_writer_addr.clear();
+
+        config.tikv_client.ttl_refreshed_txn_size = -1;
+        assert!(may_need_auto_heartbeat(0, &config));
+        assert!(may_need_auto_heartbeat(1, &config));
+
+        config.tikv_client.ttl_refreshed_txn_size = 0;
+        assert!(!may_need_auto_heartbeat(0, &config));
+        assert!(may_need_auto_heartbeat(1, &config));
+
+        config.tikv_client.ttl_refreshed_txn_size = 100;
+        assert!(!may_need_auto_heartbeat(100, &config));
+        assert!(may_need_auto_heartbeat(101, &config));
+
+        config.tikv_client.txn_chunk_writer_addr = "127.0.0.1:9999".to_owned();
+        assert!(may_need_auto_heartbeat(0, &config));
+    }
+
+    #[tokio::test]
+    async fn failed_commit_cancels_pessimistic_auto_heartbeat_immediately() {
+        let post_called = Arc::new(tokio::sync::Notify::new());
+        let post_notify = Arc::clone(&post_called);
+        let pre_called = Arc::new(tokio::sync::Notify::new());
+        let pre_notify = Arc::clone(&pre_called);
+
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |request| {
+                if request.is::<kvrpcpb::PessimisticLockRequest>() {
+                    return Ok(Box::new(kvrpcpb::PessimisticLockResponse::default()) as Box<dyn Any>);
+                }
+                if request.is::<kvrpcpb::PrewriteRequest>() {
+                    return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                        errors: vec![kvrpcpb::KeyError {
+                            conflict: Some(kvrpcpb::WriteConflict {
+                                start_ts: 10,
+                                conflict_ts: 15,
+                                key: vec![1],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if request.is::<kvrpcpb::BatchRollbackRequest>() {
+                    return Ok(Box::new(kvrpcpb::BatchRollbackResponse::default()) as Box<dyn Any>);
+                }
+                if request.is::<kvrpcpb::TxnHeartBeatRequest>() {
+                    return Ok(Box::new(kvrpcpb::TxnHeartBeatResponse {
+                        lock_ttl: 100_000,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                panic!("unexpected request in failed_commit heartbeat cancellation test");
+            },
+        )));
+        pd.set_timestamp(Timestamp::from_version(20));
+
+        let mut txn = Transaction::new(
+            Timestamp::from_version(10),
+            pd,
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(HeartbeatOption::FixedTime(Duration::from_secs(30)))
+                .drop_check(CheckLevel::None),
+            Keyspace::Disable,
+        );
+        txn.set_background_task_lifecycle_hooks(LifecycleHooks {
+            pre: Some(Arc::new(move || {
+                pre_notify.notify_one();
+            })),
+            post: Some(Arc::new(move || {
+                post_notify.notify_one();
+            })),
+        });
+
+        txn.put(vec![1], vec![2]).await.unwrap();
+        txn.pessimistic_lock([(Key::from(vec![1]), kvrpcpb::Assertion::None)], false)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), pre_called.notified())
+            .await
+            .expect("heartbeat task must start and invoke pre hook");
+
+        let err = txn.commit().await.expect_err("prewrite conflict must fail commit");
+        let _ = err;
+
+        tokio::time::timeout(Duration::from_millis(500), post_called.notified())
+            .await
+            .expect("failed commit must immediately abort 30s sleeping heartbeat task and fire post hook");
     }
 }
