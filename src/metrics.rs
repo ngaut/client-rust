@@ -676,63 +676,24 @@ impl HistogramShard {
 #[derive(Debug)]
 struct ShardedHistogramValue {
     upper_bounds: Box<[f64]>,
-    /// The first bound when every bound doubles the one before it
-    /// (`exponential_buckets(start, 2.0, n)`, most of the histograms): a
-    /// value's bucket then follows from the binary exponent of its ratio to
-    /// it, not a search.
-    doubling_start: Option<f64>,
     shards: thread_shards::ThreadShards<HistogramShard>,
 }
 
 impl ShardedHistogramValue {
     fn new(upper_bounds: &[f64]) -> Self {
         let count = upper_bounds.len();
-        let doubling_start = (count >= 2
-            && upper_bounds[0] > 0.0
-            && upper_bounds.iter().all(|bound| bound.is_finite())
-            && upper_bounds.windows(2).all(|pair| pair[1] == pair[0] * 2.0))
-        .then(|| upper_bounds[0]);
         Self {
             upper_bounds: upper_bounds.to_vec().into_boxed_slice(),
-            doubling_start,
             shards: thread_shards::ThreadShards::new(HistogramShard::new(count)),
         }
     }
 
-    /// The first bound `value` does not exceed (`upper_bounds.len()` above
-    /// them all, and for NaN).
-    fn bucket_index(&self, value: f64) -> usize {
-        let bounds = &self.upper_bounds;
-        if value.is_nan() {
-            return bounds.len();
-        }
-        let Some(start) = self.doubling_start else {
-            return bounds.partition_point(|&bound| value > bound);
-        };
-        if value <= start {
-            return 0;
-        }
-        let ratio = value / start;
-        if !ratio.is_finite() {
-            return bounds.partition_point(|&bound| value > bound);
-        }
-        // `ratio > 1` is a normal float: its smallest power of two at or
-        // above it is the bucket, settled against the bounds themselves
-        // for the division's rounding.
-        let bits = ratio.to_bits();
-        let exponent = ((bits >> 52) & 0x7ff) as usize - 1023;
-        let mut index = (exponent + usize::from(bits & ((1 << 52) - 1) != 0)).min(bounds.len());
-        while index > 0 && value <= bounds[index - 1] {
-            index -= 1;
-        }
-        while index < bounds.len() && value > bounds[index] {
-            index += 1;
-        }
-        index
-    }
-
     fn observe(&self, value: f64) {
-        let idx = self.bucket_index(value);
+        let idx = if value.is_nan() {
+            self.upper_bounds.len()
+        } else {
+            self.upper_bounds.partition_point(|&bound| value > bound)
+        };
         let count = self.upper_bounds.len();
         self.shards.with(
             || HistogramShard::new(count),
@@ -1948,40 +1909,6 @@ mod tests {
             value.observe(0.5);
             assert_eq!(value.sample_count(), 5);
         }
-    }
-
-    /// A doubling histogram finds each value's bucket from its exponent:
-    /// the very bucket the bounds' search finds, at the bounds, beside
-    /// them, and anywhere between.
-    #[test]
-    fn a_doubling_histogram_buckets_like_the_search() {
-        for bounds in [
-            prometheus::exponential_buckets(0.0005, 2.0, 29).unwrap(),
-            prometheus::exponential_buckets(1.0, 2.0, 20).unwrap(),
-            prometheus::exponential_buckets(0.1, 2.0, 3).unwrap(),
-        ] {
-            let histogram = ShardedHistogramValue::new(&bounds);
-            assert!(histogram.doubling_start.is_some());
-            let search = |value: f64| {
-                if value.is_nan() { bounds.len() } else { bounds.partition_point(|&bound| value > bound) }
-            };
-            let mut values = vec![0.0, -1.0, f64::MIN_POSITIVE, 5e-324, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::MAX];
-            for &bound in &bounds {
-                values.extend([bound, bound.next_up(), bound.next_down(), bound * 1.5, bound / 3.0]);
-            }
-            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-            for _ in 0..100_000 {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                values.push(f64::from_bits(seed >> 2) % (bounds[bounds.len() - 1] * 4.0));
-            }
-            for value in values {
-                assert_eq!(histogram.bucket_index(value), search(value), "{value:e} over {bounds:?}");
-            }
-        }
-        // Other bounds keep the search.
-        assert!(ShardedHistogramValue::new(&[1.0, 2.0, 5.0]).doubling_start.is_none());
     }
 
     /// The count is every observation's, the buckets cumulative over the
