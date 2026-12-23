@@ -761,8 +761,28 @@ type TxnFileResourceAccounting = (
     ResourceControlRequestInfo,
 );
 
+/// What a transaction's 2PC reads of its `KVTxn`. client-go's committer
+/// points at the transaction; here they share one value, which a setter
+/// copies only while a committer still holds it.
+#[derive(Clone, Default)]
+struct CommitSettings(Arc<CommitSettingsFields>);
+
+impl std::ops::Deref for CommitSettings {
+    type Target = CommitSettingsFields;
+
+    fn deref(&self) -> &CommitSettingsFields {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for CommitSettings {
+    fn deref_mut(&mut self) -> &mut CommitSettingsFields {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 #[derive(Clone)]
-struct CommitSettings {
+struct CommitSettingsFields {
     variables: Arc<Variables>,
     force_sync_log: bool,
     causal_consistency: bool,
@@ -790,7 +810,7 @@ struct CommitSettings {
     commit_wait_until_tso_timeout: Duration,
 }
 
-impl Default for CommitSettings {
+impl Default for CommitSettingsFields {
     fn default() -> Self {
         Self {
             variables: crate::kv::default_variables(),
@@ -820,7 +840,7 @@ impl Default for CommitSettings {
     }
 }
 
-impl CommitSettings {
+impl CommitSettingsFields {
     fn decorate_request_context(&self, context: &mut kvrpcpb::Context, timeout: Duration) {
         context.sync_log = self.force_sync_log;
         context.disk_full_opt = self.disk_full_option as i32;
@@ -13194,11 +13214,11 @@ mod tests {
 
         let lag_rpc = Arc::new(MockPdClient::default());
         lag_rpc.set_timestamp(Timestamp::from_version(1));
-        let mut settings = CommitSettings {
+        let mut settings = CommitSettings(Arc::new(super::CommitSettingsFields {
             commit_wait_until_tso: 2,
             commit_wait_until_tso_timeout: Duration::ZERO,
             ..Default::default()
-        };
+        }));
         let committer = source_test_committer(
             lag_rpc,
             Some(Key::from(b"key".to_vec())),
@@ -13861,10 +13881,10 @@ mod tests {
                     Some(Key::from(b"k".to_vec())),
                     vec![source_test_mutation("k", kvrpcpb::Op::Put)],
                     options,
-                    CommitSettings {
+                    CommitSettings(Arc::new(super::CommitSettingsFields {
                         variables: Arc::clone(&variables),
                         ..Default::default()
-                    },
+                    })),
                 )
                 .with_pessimistic_lock_keys(BTreeSet::from([b"k".to_vec()]));
                 committer
@@ -13962,10 +13982,10 @@ mod tests {
             Some(Key::from(b"k".to_vec())),
             vec![source_test_mutation("k", kvrpcpb::Op::Put)],
             TransactionOptions::new_optimistic(),
-            CommitSettings {
+            CommitSettings(Arc::new(super::CommitSettingsFields {
                 variables: Arc::new(variables),
                 ..Default::default()
-            },
+            })),
         );
         let operation = crate::async_util::Cancellation::default();
         let scoped = crate::async_util::with_background_rpc_context(operation.clone(), async {
@@ -15304,10 +15324,10 @@ mod tests {
                 ))
             },
         )));
-        let mut settings = CommitSettings {
+        let mut settings = CommitSettings(Arc::new(super::CommitSettingsFields {
             prewrite_lock_policy: PrewriteEncounterLockPolicy::NoResolve,
             ..Default::default()
-        };
+        }));
         let mut committer = source_test_committer(
             rpc,
             Some(Key::from(b"key".to_vec())),
