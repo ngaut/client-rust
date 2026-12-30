@@ -3190,6 +3190,52 @@ impl<PdC: PdClient> Transaction<PdC> {
         })
     }
 
+    /// Whether `key` was locked by an earlier statement, or by this one under
+    /// fair locking, with nothing left to check about it.
+    fn holds_checked_lock(&self, key: &[u8]) -> bool {
+        if self.buffer.holds_checked_lock(key) {
+            return true;
+        }
+        self.aggressive_locking.as_ref().is_some_and(|aggressive| {
+            if aggressive.current.is_empty() {
+                return false;
+            }
+            let key = Key::from(key.to_vec()).encode_keyspace(self.store.keyspace, KeyMode::Txn);
+            aggressive.current.contains_key(&key) && !self.buffer.needs_check_exists(&key)
+        })
+    }
+
+    /// client-go `KVTxn.LockKeys` of keys the transaction already holds: it
+    /// sends nothing, so it needs neither the statement's ctx nor a copy of
+    /// the keys. `false`: a key is not held, or the call has more to do than
+    /// to answer that; nothing was done.
+    pub fn lock_held_keys(&mut self, context: &LockContext, keys: &[impl AsRef<[u8]>]) -> bool {
+        // Several keys end fair locking (`exitAggressiveLockingIfInapplicable`),
+        // and a lock of the previous attempt may have to be updated.
+        let fair_locking_has_work = self
+            .aggressive_locking
+            .as_ref()
+            .is_some_and(|aggressive| keys.len() > 1 || !aggressive.previous.is_empty());
+        if context.in_share_mode
+            || fair_locking_has_work
+            || self.shared_lock_abort.is_some()
+            || self.check_allow_operation_blocking().is_err()
+            || !keys.iter().all(|key| self.holds_checked_lock(key.as_ref()))
+        {
+            return false;
+        }
+        let _timer = crate::stats::txn_command_timer("lock_keys", self.commit_settings.request_source.is_internal());
+        if context.return_values {
+            for key in keys {
+                context.insert_returned_value(
+                    key.as_ref().to_vec(),
+                    ReturnedValue { already_locked: true, ..Default::default() },
+                );
+            }
+        }
+        true
+    }
+
     /// Lock keys and invoke `callback` after the source aggressive-lock
     /// applicability preflight, including any later error.
     pub fn lock_keys_with_context_and_callback<'a, F: FnOnce() + 'a>(
@@ -12827,6 +12873,63 @@ mod tests {
         );
     }
 
+    /// A held key is answered without a request under fair locking: one an
+    /// earlier statement locked, and one this attempt locked. Several keys end
+    /// fair locking, and a lock of the previous attempt may need an update, so
+    /// those take the whole call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_keys_are_answered_locally_under_fair_locking() {
+        for keyspace in [Keyspace::Disable, Keyspace::Enable { keyspace_id: 7 }] {
+            let dispatches = Arc::new(AtomicUsize::new(0));
+            let captured_dispatches = dispatches.clone();
+            let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+                move |request: &dyn Any| {
+                    if request.is::<kvrpcpb::PessimisticRollbackRequest>() {
+                        return Ok(Box::<kvrpcpb::PessimisticRollbackResponse>::default() as Box<dyn Any>);
+                    }
+                    assert!(request.is::<kvrpcpb::PessimisticLockRequest>());
+                    captured_dispatches.fetch_add(1, Ordering::SeqCst);
+                    Ok(Box::new(kvrpcpb::PessimisticLockResponse {
+                        results: vec![kvrpcpb::PessimisticLockKeyResult {
+                            r#type: kvrpcpb::PessimisticLockKeyResultType::LockResultNormal as i32,
+                            existence: true,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }) as Box<dyn Any>)
+                },
+            )));
+            rpc.set_timestamp(Timestamp::from_version(2));
+            let mut transaction = Transaction::new(
+                Timestamp::from_version(1),
+                rpc,
+                TransactionOptions::new_pessimistic()
+                    .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                    .drop_check(CheckLevel::None),
+                keyspace,
+            );
+            let mut held = crate::LockContext::new(10, 0, std::time::SystemTime::now());
+            held.init_return_values(1);
+
+            transaction.start_aggressive_locking();
+            assert!(!transaction.lock_held_keys(&held, &["a"]));
+            transaction.lock_keys(["a".to_owned()]).await.unwrap();
+            assert!(transaction.lock_held_keys(&held, &["a"]));
+            assert_eq!(held.value_not_locked(b"a"), (None, false));
+            transaction.done_aggressive_locking().await.unwrap();
+
+            transaction.start_aggressive_locking();
+            assert!(transaction.lock_held_keys(&held, &["a"]));
+            assert!(!transaction.lock_held_keys(&held, &["a", "a"]));
+            transaction.lock_keys(["b".to_owned()]).await.unwrap();
+            transaction.retry_aggressive_locking().await.unwrap();
+            assert!(!transaction.lock_held_keys(&held, &["b"]));
+            transaction.cancel_aggressive_locking().await.unwrap();
+            assert!(!transaction.lock_held_keys(&held, &["b"]));
+            assert_eq!(dispatches.load(Ordering::SeqCst), 2);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn source_aggressive_retry_relocks_after_the_managed_ttl_window() {
         let dispatches = Arc::new(AtomicUsize::new(0));
@@ -21302,6 +21405,19 @@ mod tests {
             .unwrap();
         assert_eq!(dispatches.load(Ordering::SeqCst), 1);
         assert_eq!(duplicate.value_not_locked(b"key"), (None, false));
+
+        // The held key alone needs no request; with another key, in share
+        // mode or with its existence to be checked it takes the whole call.
+        let mut held = crate::LockContext::new(10, 0, std::time::SystemTime::now());
+        held.init_return_values(1);
+        assert!(!transaction.lock_held_keys(&held, &["key", "other"]));
+        assert_eq!(held.value_not_locked(b"key"), (None, true));
+        assert!(transaction.lock_held_keys(&held, &["key"]));
+        assert_eq!(held.value_not_locked(b"key"), (None, false));
+        held.in_share_mode = true;
+        assert!(!transaction.lock_held_keys(&held, &["key"]));
+        held.in_share_mode = false;
+        assert_eq!(dispatches.load(Ordering::SeqCst), 1);
 
         let mut no_values = crate::LockContext::new(10, 0, std::time::SystemTime::now());
         no_values.lock_only_if_exists = true;
