@@ -324,7 +324,7 @@ impl Buffer {
     pub fn get_primary_key(&self) -> Option<Key> {
         self.primary_key.clone().or_else(|| {
             self.memdb
-                .managed_pipelined_metadata()
+                .flush_metadata()
                 .primary_key
                 .map(Key::from)
         })
@@ -332,7 +332,7 @@ impl Buffer {
 
     /// Whether [`Self::get_primary_key`] names one, without copying it.
     pub(crate) fn has_primary_key(&self) -> bool {
-        self.primary_key.is_some() || self.memdb.managed_pipelined_metadata().primary_key.is_some()
+        self.primary_key.is_some() || self.memdb.flush_metadata().primary_key.is_some()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -423,7 +423,7 @@ impl Buffer {
 
     fn memdb_flags(&self, key: &Key) -> KeyFlags {
         self.memdb
-            .get_flags_readonly(&self.logical_key(key))
+            .get_flags(&self.logical_key(key))
             .unwrap_or_default()
     }
 
@@ -618,7 +618,7 @@ impl Buffer {
         let logical_key = self.logical_key(key);
         let preserve_constraint = self
             .memdb
-            .get_flags_readonly(&logical_key)
+            .get_flags(&logical_key)
             .is_ok_and(KeyFlags::has_need_constraint_check_in_prewrite);
         let mut operations = vec![
             FlagsOp::DelKeyLocked,
@@ -651,7 +651,7 @@ impl Buffer {
             .is_ok_and(|value| value.is_empty())
             && self
                 .memdb
-                .get_flags_readonly(&logical_key)
+                .get_flags(&logical_key)
                 .is_ok_and(|flags| !flags.has_presume_key_not_exists());
         let result = if was_plain_tombstone {
             self.memdb.set(&logical_key, &value)
@@ -732,7 +732,7 @@ impl Buffer {
         options: MutationOptions,
     ) -> Result<()> {
         let logical_key = self.logical_key(key);
-        if self.memdb.get_flags_readonly(&logical_key).is_err() {
+        if self.memdb.get_flags(&logical_key).is_err() {
             return Err(crate::Error::StringError(
                 "mutation options require an existing buffered mutation".to_owned(),
             ));
@@ -814,7 +814,7 @@ where
     F: FnOnce(BoundRange, u32) -> Fut,
     Fut: Future<Output = Result<Vec<KvPair>>>,
 {
-    if memdb.is_some_and(MemDb::is_managed_pipelined) {
+    if memdb.is_some_and(MemDb::is_pipelined) {
         return Err(crate::Error::StringError(
             "pipelined memdb does not support Iter".to_owned(),
         ));
