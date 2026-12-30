@@ -36,6 +36,7 @@ use crate::region_request::{
 };
 use crate::request::Shardable;
 use crate::request::{KvRequest, StoreRequest};
+use crate::util::iter::FlatMapOkIterExt as _;
 use crate::resource_control::ResourceGroupControllerHandle;
 use crate::retry::{
     RetryBackoffer, RetryConfig, BO_IS_WITNESS, BO_MAX_REGION_NOT_INITIALIZED,
@@ -4711,9 +4712,7 @@ pub(crate) trait PlanOnce: Plan {
 
     /// [`Self::execute_once`] on the caller's goroutine (Part F of the
     /// go-shaped hot path plan); the default waits for the async run.
-    fn execute_once_blocking(self) -> Result<Self::Result> {
-        crate::go::block_on(self.execute_once())
-    }
+    fn execute_once_blocking(self) -> Result<Self::Result>;
 }
 
 impl<P: Plan + Shardable, PdC: PdClient, R: RegionRetryState> PlanOnce
@@ -4759,6 +4758,19 @@ impl<In: Clone + Send + Sync + 'static, P: PlanOnce<Result = Vec<Result<In>>>, M
 /// A merge strategy which collects data from a response into a single type.
 #[derive(Clone, Copy)]
 pub struct Collect;
+
+impl Collect {
+    /// The pairs of every shard's response, in the shards' order.
+    pub(crate) fn pairs<R>(
+        input: Vec<Result<R>>,
+        pairs: fn(R) -> Vec<kvrpcpb::KvPair>,
+    ) -> Result<Vec<crate::KvPair>> {
+        input
+            .into_iter()
+            .flat_map_ok(|response| pairs(response).into_iter().map(Into::into))
+            .collect()
+    }
+}
 
 /// A merge strategy that only takes the first element. It's used for requests
 /// that should have exactly one response, e.g. a get request.
