@@ -836,7 +836,7 @@ impl<Req: KvRequest> Dispatch<Req> {
             (Err(error), _) => Err(error),
             (Ok(()), None) => {
                 if let Some(slot) = dispatched_target {
-                    *slot = Some(self.target.clone());
+                    *slot = Some(self.target);
                 }
                 send()
             }
@@ -849,7 +849,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                 let result = interceptor.dispatch_blocking(&self.target, request, &next);
                 if reached_transport.load(std::sync::atomic::Ordering::Relaxed) {
                     if let Some(slot) = dispatched_target {
-                        *slot = Some(self.target.clone());
+                        *slot = Some(self.target);
                     }
                 }
                 result
@@ -1088,7 +1088,7 @@ impl<Req: KvRequest> Dispatch<Req> {
             (Err(error), _) => Err(error),
             (Ok(()), None) => {
                 if let Some(slot) = dispatched_target {
-                    *slot = Some(self.target.clone());
+                    *slot = Some(self.target);
                 }
                 send().await
             }
@@ -1101,7 +1101,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                 let result = interceptor.dispatch(&self.target, request, next).await;
                 if reached_transport.load(std::sync::atomic::Ordering::Relaxed) {
                     if let Some(slot) = dispatched_target {
-                        *slot = Some(self.target.clone());
+                        *slot = Some(self.target);
                     }
                 }
                 result
@@ -4667,7 +4667,7 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
             plan.apply_store(&store);
             let permits = permits.clone();
             let timeout = self.timeout;
-            let (store_id, store_addr) = (store.id, store.target.clone());
+            let (store_id, store_addr) = (store.id, store.target);
             join_set.spawn(crate::trace::inherit_trace_context(crate::async_util::inherit_background_rpc_context(
                 crate::trace::inherit_client_spans(Box::pin(async move {
                     let _permit = permits.acquire_owned().await;
@@ -4903,6 +4903,9 @@ pub struct ResolveLock<P: Plan, PdC: PdClient> {
     /// Count the first response of a native concurrent BatchGet shard using
     /// client-go's async callback result labels.
     pub(crate) record_async_batch_get_metric: bool,
+    /// The Backoffer this plan's retries charge, which its lock resolution
+    /// charges too. It is one region batch's own, so it is not in `env`.
+    pub(crate) retry_owner: Option<Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>>,
     /// The plan-wide handles every clone of this plan shares; a clone
     /// that changes one copies the bundle first.
     pub(crate) env: Arc<ResolveLockEnv<PdC>>,
@@ -5049,6 +5052,15 @@ impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
     pub(crate) fn env_mut(&mut self) -> &mut ResolveLockEnv<PdC> {
         crate::util::sync::make_mut(&mut self.env)
     }
+
+    /// The context this plan resolves the locks it meets under.
+    pub(crate) fn resolve_locks_context(&self) -> ResolveLocksContext {
+        let mut context = self.env.resolve_locks_context.clone();
+        if let Some(owner) = &self.retry_owner {
+            context.retry_owner = Some(Arc::clone(owner));
+        }
+        context
+    }
 }
 
 impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
@@ -5064,6 +5076,7 @@ impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
             prewrite_lock_conflict: self.prewrite_lock_conflict,
             max_timestamp_point_get: self.max_timestamp_point_get,
             record_async_batch_get_metric: self.record_async_batch_get_metric,
+            retry_owner: self.retry_owner.clone(),
             env: Arc::clone(&self.env),
         }
     }
@@ -5349,7 +5362,7 @@ where
                 guard.update(&locks);
             } else {
                 resolving_locks_guard = Some(ResolvingLocksGuard::new(
-                    self.env.resolve_locks_context.clone(),
+                    self.resolve_locks_context(),
                     &locks,
                     self.timestamp.version(),
                 ));
@@ -5392,7 +5405,7 @@ where
                         pd_client.clone(),
                         self.keyspace,
                         self.env.keyspace_name.as_deref(),
-                        self.env.resolve_locks_context.clone(),
+                        self.resolve_locks_context(),
                         read_lock_context,
                     ))
                     .await
@@ -5408,7 +5421,7 @@ where
                         pd_client.clone(),
                         self.keyspace,
                         self.env.keyspace_name.as_deref(),
-                        self.env.resolve_locks_context.clone(),
+                        self.resolve_locks_context(),
                     ))
                     .await
                 }
@@ -8463,6 +8476,38 @@ mod test {
         )));
     }
 
+    /// A region batch charges its own Backoffer: naming it leaves the
+    /// request's shared handles shared, and reaches the lock resolver.
+    #[test]
+    fn a_retry_owner_reaches_the_lock_resolver_without_copying_the_shared_handles() {
+        let request = ResolveLock {
+            inner: ErrPlan,
+            timestamp: Timestamp::default(),
+            keyspace: Keyspace::Disable,
+            read_lock_context: None,
+            snapshot_lock_backoff: None,
+            response_locks_only: false,
+            prewrite_lock_conflict: None,
+            max_timestamp_point_get: false,
+            record_async_batch_get_metric: false,
+            retry_owner: None,
+            env: Arc::new(crate::request::plan::ResolveLockEnv {
+                backoff: Backoff::no_backoff(),
+                pd_client: Arc::new(MockPdClient::default()),
+                keyspace_name: None,
+                resolve_locks_context: ResolveLocksContext::default(),
+                snapshot_runtime_stats: None,
+                pessimistic_lock_wait: None,
+            }),
+        };
+        let owner = new_snapshot_retry_owner(Arc::default());
+        let mut batch = request.clone_with_inner(ErrPlan);
+        batch.set_snapshot_retry_owner(Arc::clone(&owner));
+        assert!(Arc::ptr_eq(&batch.env, &request.env));
+        assert!(Arc::ptr_eq(&batch.resolve_locks_context().retry_owner.unwrap(), &owner));
+        assert!(request.resolve_locks_context().retry_owner.is_none());
+    }
+
     #[tokio::test]
     async fn test_err() {
         let plan = RetryableMultiRegion {
@@ -8476,6 +8521,7 @@ mod test {
                 prewrite_lock_conflict: None,
                 max_timestamp_point_get: false,
                 record_async_batch_get_metric: false,
+                retry_owner: None,
                 env: std::sync::Arc::new(crate::request::plan::ResolveLockEnv {
                 backoff: Backoff::no_backoff(),
                 pd_client: Arc::new(MockPdClient::default()),
@@ -8677,6 +8723,7 @@ mod test {
             prewrite_lock_conflict: None,
             max_timestamp_point_get: false,
             record_async_batch_get_metric: false,
+            retry_owner: None,
             env: std::sync::Arc::new(crate::request::plan::ResolveLockEnv {
             backoff: Backoff::no_backoff(),
             pd_client: Arc::new(MockPdClient::default()),
@@ -9171,6 +9218,7 @@ mod test {
             prewrite_lock_conflict: None,
             max_timestamp_point_get: false,
             record_async_batch_get_metric: false,
+            retry_owner: None,
             env: std::sync::Arc::new(crate::request::plan::ResolveLockEnv {
             backoff: Backoff::no_backoff(),
             pd_client: Arc::new(MockPdClient::default()),
