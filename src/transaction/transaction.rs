@@ -9456,6 +9456,10 @@ impl<PdC: PdClient> Committer<PdC> {
                 commit_timestamp.version()
             )));
         }
+        self.check_commit_timestamp_upper_bound(commit_timestamp)
+    }
+
+    fn check_commit_timestamp_upper_bound(&self, commit_timestamp: &Timestamp) -> Result<()> {
         if self
             .settings
             .commit_timestamp_upper_bound
@@ -10215,8 +10219,8 @@ impl<PdC: PdClient> Committer<PdC> {
                         check_min_commit_ts_gap(&expired)?;
                         // client-go's actionCommit retry allocates a fresh
                         // timestamp and updates CommitVersion in place. The
-                        // initial schema, lifetime, and upper-bound checks
-                        // are deliberately not repeated at this boundary.
+                        // initial schema and lifetime checks are deliberately
+                        // not repeated at this boundary.
                         // client-go `actionCommit` retries on its batch
                         // Backoffer, whose ctx the commit's sends set.
                         commit_version = match &source_retry_owner {
@@ -10226,6 +10230,10 @@ impl<PdC: PdClient> Committer<PdC> {
                                 self.get_timestamp_for_commit_with_bo_blocking(&mut self.new_txn_backoffer(bo, max_sleep))?
                             }
                         };
+                        // client-go pull request 2143 (pingcap/tidb#69836):
+                        // the new timestamp must stay under the upper bound,
+                        // as `prepareTxnFileCommitTS` checks on its retry.
+                        self.check_commit_timestamp_upper_bound(&commit_version)?;
                         continue;
                     }
                     Some(err) => return Err(err),
@@ -23971,7 +23979,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn source_standard_commit_ts_expired_reallocates_without_revalidating() {
+    async fn source_standard_commit_ts_expired_reallocates_and_rechecks_only_the_upper_bound() {
         struct Version;
         impl super::SchemaVersion for Version {
             fn schema_meta_version(&self) -> i64 {
@@ -24031,15 +24039,15 @@ mod tests {
                 Ok(Box::<kvrpcpb::CommitResponse>::default() as Box<dyn Any>)
             },
         )));
-        rpc.set_timestamp(Timestamp::from_version(9));
+        rpc.set_timestamp_sequence([9, 10].map(Timestamp::from_version));
         let schema_checks = Arc::new(AtomicUsize::new(0));
-        let upper_bound_checks = Arc::new(AtomicUsize::new(0));
+        let upper_bound_checks = Arc::new(Mutex::new(Vec::new()));
         let captured_upper_bound_checks = Arc::clone(&upper_bound_checks);
         let mut settings = CommitSettings::default();
         settings.schema_version = Some(Arc::new(Version));
         settings.schema_lease_checker = Some(Arc::new(Checker(Arc::clone(&schema_checks))));
-        settings.commit_timestamp_upper_bound = Some(Arc::new(move |_| {
-            captured_upper_bound_checks.fetch_add(1, Ordering::SeqCst);
+        settings.commit_timestamp_upper_bound = Some(Arc::new(move |commit_ts| {
+            captured_upper_bound_checks.lock().unwrap().push(commit_ts);
             true
         }));
         let tagger_calls = Arc::new(AtomicUsize::new(0));
@@ -24070,16 +24078,16 @@ mod tests {
                 .await
                 .unwrap()
                 .version(),
-            9
+            10
         );
-        assert_eq!(*commit_versions.lock().unwrap(), vec![9, 9]);
+        assert_eq!(*commit_versions.lock().unwrap(), vec![9, 10]);
         assert_eq!(
             *primary_keys.lock().unwrap(),
             vec![b"tagged-primary-1".to_vec(), b"tagged-primary-1".to_vec()]
         );
         assert_eq!(tagger_calls.load(Ordering::SeqCst), 1);
         assert_eq!(schema_checks.load(Ordering::SeqCst), 1);
-        assert_eq!(upper_bound_checks.load(Ordering::SeqCst), 1);
+        assert_eq!(*upper_bound_checks.lock().unwrap(), vec![9, 10]);
     }
 
     /// Go `actionCommit.handleSingleBatch` compares the key TiKV sent before

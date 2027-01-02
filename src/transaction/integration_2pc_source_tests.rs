@@ -770,6 +770,73 @@ fn source_go_integration_tests_2pc_test_TestRejectCommitTS() {
     });
 }
 
+/// client-go pull request 2143: the retry of a rejected primary commit checks
+/// its new commit timestamp against the upper bound.
+#[test]
+#[serial_test::serial]
+#[allow(non_snake_case)]
+fn source_go_integration_tests_2pc_test_TestCommitTSUpperBoundCheckOnCommitTSExpired() {
+    source_2pc_run(|| async move {
+        let (cluster, pd) = source_integration_store();
+        let key = b"~2pc/commit_ts_upper_bound".to_vec();
+        let mut transaction = source_integration_transaction(&pd, false).await;
+        transaction.put(key.clone(), b"value".to_vec()).await.unwrap();
+        let checked = Arc::new(Mutex::new(Vec::new()));
+        let captured_checked = Arc::clone(&checked);
+        transaction.set_commit_timestamp_upper_bound_check(move |commit_ts| {
+            let mut checked = captured_checked.lock().unwrap();
+            checked.push(commit_ts);
+            checked.len() == 1
+        });
+        let requests = Arc::new(AtomicUsize::new(0));
+        let captured_requests = Arc::clone(&requests);
+        transaction.set_rpc_interceptor(crate::new_rpc_interceptor(
+            "commit-ts-expired",
+            move |_, request, next| {
+                let expired = request
+                    .as_any()
+                    .downcast_ref::<kvrpcpb::CommitRequest>()
+                    .filter(|_| captured_requests.fetch_add(1, Ordering::SeqCst) == 0)
+                    .map(|commit| kvrpcpb::CommitTsExpired {
+                        start_ts: commit.start_version,
+                        attempted_commit_ts: commit.commit_version,
+                        min_commit_ts: commit.commit_version + 1,
+                        key: commit.keys[0].clone(),
+                    });
+                Box::pin(async move {
+                    let Some(expired) = expired else {
+                        return next().await;
+                    };
+                    Ok(Box::new(kvrpcpb::CommitResponse {
+                        error: Some(Box::new(kvrpcpb::KeyError {
+                            commit_ts_expired: Some(expired),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }) as Box<dyn Any>)
+                })
+            },
+        ));
+
+        let error = Box::pin(transaction.commit()).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("check commit ts upper bound fail"),
+            "{error:?}"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let checked = checked.lock().unwrap().clone();
+        assert!(
+            matches!(checked[..], [first, renewed] if renewed > first),
+            "{checked:?}"
+        );
+        source_2pc_wait_unlocked(&cluster, &key);
+        let reader = source_integration_transaction(&pd, false).await;
+        assert_eq!(reader.get(key).await.unwrap(), None);
+    });
+}
+
 #[test]
 #[allow(non_snake_case)]
 fn source_go_integration_tests_2pc_test_TestPessimisticLockedKeysDedup() {
